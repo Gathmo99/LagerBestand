@@ -143,6 +143,7 @@ window.addEventListener('error', function(e){
     <button class="tab" onclick="showTab('outgoing',this)">Warenausgang</button>
     <button class="tab" onclick="showTab('issues',this)">Versand</button>
     <button class="tab" onclick="showTab('history',this)">Historie</button>
+    <button class="tab" onclick="showTab('warenwert',this)">Warenwert</button>
     <button id="tabBtnUsers" class="tab hidden" onclick="showTab('users',this)">Benutzer</button>
   </div>
 
@@ -421,6 +422,25 @@ window.addEventListener('error', function(e){
         <input class="search" id="issueSearch" oninput="render()" placeholder="Suche Kunde, Projekt, Tracking, Seriennummer ...">
         <div id="issueList"></div>
       </div>
+    </div>
+  </section>
+
+  <section id="warenwert" class="view hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h3>Warenwert je Monat</h3>
+        <div class="row">
+          <select id="valueYear" onchange="renderValueTab()" style="width:auto"></select>
+          <select id="valueBasis" onchange="renderValueTab()" style="width:auto">
+            <option value="ek">Bewertung: Einkaufspreis (EK)</option>
+            <option value="vk">Bewertung: Verkaufspreis (VK)</option>
+          </select>
+          <button class="blue" onclick="exportValueExcel()">📊 Export (Excel)</button>
+        </div>
+      </div>
+      <div style="overflow:auto"><table id="valueTable"></table></div>
+      <p id="valueNote"></p>
+      <small class="muted">Zugang = Wareneingang, Storno = zurückgebuchte Versände, Abgang = Versand und Warenausgang. Bewertet wird mit dem aktuellen Preis des Artikels (die Historie speichert keine Preise). Der Endwert wird vom heutigen Lagerwert rückwärts berechnet.</small>
     </div>
   </section>
 
@@ -2052,7 +2072,7 @@ async function bookOutgoing(btn){
   } finally { setLoading(btn,false); }
 }
 function render(){
-  applyRoleUI();renderSelects();renderDashboard();renderArticles();renderIssues();renderHistory();renderPositions();renderOutgoingPositions()
+  applyRoleUI();renderSelects();renderDashboard();renderArticles();renderIssues();renderHistory();renderValueTab();renderPositions();renderOutgoingPositions()
 }
 function renderSelects(){
   const opts=state.articles.map(a=>`<option value="${a.id}">${a.name} | Bestand: ${a.stock||0}</option>`).join('');
@@ -2066,6 +2086,89 @@ function renderDashboard(){
   const lows=state.articles.filter(a=>(+a.min||0)>0 && (+a.stock||0)<=+a.min);
   lowStockList.innerHTML=lows.map(a=>`<span class="badge low">${a.name}: ${a.stock}/${a.min}</span>`).join('')||'<small class="muted">Alles im grünen Bereich.</small>';
   recentHistory.innerHTML=state.history.slice(0,8).map(h=>`<div><b>${h.type}</b> ${h.article} (${h.qty})<br><small>${todayText(h.date)} ${h.customer||''}</small></div><hr>`).join('')||'<small class="muted">Noch keine Bewegungen.</small>';
+}
+const MONTH_NAMES=['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'];
+
+// Bewertet jede Historien-Bewegung mit dem aktuellen EK/VK des Artikels.
+// Freie Positionen und gelöschte Artikel haben keinen Preis und zählen mit 0 (werden gezählt und gemeldet).
+function valueMovements(basis){
+  return state.history.filter(h=>h.date&&!isNaN(new Date(h.date))).map(h=>{
+    const a=h.article_id?getArticle(h.article_id):null;
+    const unit=a?(+a[basis]||0):0, qty=+h.qty||0;
+    return {h,date:new Date(h.date),qty,unit,value:qty*unit,known:!!a};
+  });
+}
+// Endwert Monatsende = heutiger Lagerwert minus alle Bewegungen danach; Startwert = Endwert des Vormonats.
+function computeMonthlyValue(year,basis){
+  const mv=valueMovements(basis);
+  const total=state.articles.reduce((s,a)=>s+(+a.stock||0)*(+a[basis]||0),0);
+  const zug=Array(12).fill(0), sto=Array(12).fill(0), abg=Array(12).fill(0);
+  let after=0, unpriced=0;
+  mv.forEach(m=>{
+    const y=m.date.getFullYear();
+    if(y>year){after+=m.value;return}
+    if(y!==year)return;
+    if(!m.known)unpriced++;
+    const i=m.date.getMonth();
+    if(m.h.type==='Storno')sto[i]+=m.value;
+    else if(m.value>=0&&m.h.type!=='Versand'&&m.h.type!=='Warenausgang')zug[i]+=m.value;
+    else abg[i]+=-m.value;
+  });
+  const end=Array(12), start=Array(12);
+  let running=total-after;
+  for(let i=11;i>=0;i--){end[i]=running;start[i]=running-zug[i]-sto[i]+abg[i];running=start[i]}
+  return {zug,sto,abg,start,end,unpriced,movements:mv};
+}
+function valueYears(){
+  const ys=state.history.filter(h=>h.date&&!isNaN(new Date(h.date))).map(h=>new Date(h.date).getFullYear());
+  return [...new Set([new Date().getFullYear(),...ys])].sort((a,b)=>b-a);
+}
+function currentValueSelection(){
+  const ys=valueYears(), sel=document.getElementById('valueYear');
+  const wanted=+sel.value||ys[0];
+  return {ys,year:ys.includes(wanted)?wanted:ys[0],basis:document.getElementById('valueBasis').value||'ek'};
+}
+function renderValueTab(){
+  const sel=document.getElementById('valueYear'), table=document.getElementById('valueTable');
+  if(!sel||!table)return;
+  const {ys,year,basis}=currentValueSelection();
+  sel.innerHTML=ys.map(y=>`<option value="${y}" ${y===year?'selected':''}>${y}</option>`).join('');
+  const d=computeMonthlyValue(year,basis);
+  const sum=a=>a.reduce((s,v)=>s+v,0);
+  const cell=(v,b)=>`<td style="text-align:right;white-space:nowrap">${b?'<b>'+money(v)+'</b>':money(v)}</td>`;
+  const row=(label,vals,total,b)=>`<tr><td style="white-space:nowrap"><b>${label}</b></td>${vals.map(v=>cell(v,b)).join('')}${cell(total,b)}</tr>`;
+  table.innerHTML=`<tr><th></th>${MONTH_NAMES.map(m=>`<th style="text-align:right">${m}</th>`).join('')}<th style="text-align:right">Jahr ${year}</th></tr>`
+    +row('Startwert Monatsanfang',d.start,d.start[0])
+    +row('Zugang (Wareneingang)',d.zug,sum(d.zug))
+    +row('Storno (zurückgebucht)',d.sto,sum(d.sto))
+    +row('Abgang (Versand/Ausgang)',d.abg.map(v=>-v),-sum(d.abg))
+    +row('Endwert Monatsende',d.end,d.end[11],true);
+  document.getElementById('valueNote').innerHTML=d.unpriced?`<small class="muted">${d.unpriced} Bewegung(en) ohne Artikelpreis (freie Positionen oder gelöschte Artikel) sind mit 0 € bewertet.</small>`:'';
+}
+function exportValueExcel(){
+  if(typeof XLSX==='undefined'){toast('Excel-Bibliothek konnte nicht geladen werden');return}
+  const {year,basis}=currentValueSelection(), label=basis==='vk'?'VK':'EK';
+  const d=computeMonthlyValue(year,basis);
+  const r2=v=>+(+v).toFixed(2), sum=a=>a.reduce((s,v)=>s+v,0);
+  const wb=XLSX.utils.book_new();
+  const line=(name,vals,total)=>[name,...vals.map(r2),r2(total)];
+  XLSX.utils.book_append_sheet(wb,sheetFromRows(
+    ['Warenwert in € ('+label+')',...MONTH_NAMES,'Jahr '+year],
+    [line('Startwert Monatsanfang',d.start,d.start[0]),
+     line('Zugang (Wareneingang)',d.zug,sum(d.zug)),
+     line('Storno (zurückgebucht)',d.sto,sum(d.sto)),
+     line('Abgang (Versand/Ausgang)',d.abg.map(v=>-v),-sum(d.abg)),
+     line('Endwert Monatsende',d.end,d.end[11])],
+    [26,...Array(12).fill(13),14]
+  ),'Warenwert '+year);
+  const rows=d.movements.filter(m=>m.date.getFullYear()===year).sort((a,b)=>a.date-b.date)
+    .map(m=>[todayText(m.date),m.h.type||'',m.h.article||'',m.qty,r2(m.unit),r2(m.value),m.known?'':'ohne Artikelpreis',m.h.customer||'',m.h.issue_number||'']);
+  XLSX.utils.book_append_sheet(wb,sheetFromRows(
+    ['Datum','Aktion','Artikel','Menge','Preis/Stück (€)','Wert (€)','Hinweis','Kunde','Versand-Nr.'],
+    rows,[18,16,28,8,14,12,18,20,16]
+  ),'Bewegungen '+year);
+  XLSX.writeFile(wb,`Warenwert-${year}-${label}.xlsx`);
+  toast('Excel-Export erstellt');
 }
 function renderArticles(){
   const q=(articleSearch?.value||'').toLowerCase();
