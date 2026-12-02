@@ -142,6 +142,7 @@ window.addEventListener('error', function(e){
     <button class="tab" onclick="showTab('incoming',this)">Wareneingang</button>
     <button class="tab" onclick="showTab('outgoing',this)">Warenausgang</button>
     <button class="tab" onclick="showTab('issues',this)">Versand</button>
+    <button class="tab" onclick="showTab('orders',this)">Bestellungen</button>
     <button class="tab" onclick="showTab('history',this)">Historie</button>
     <button class="tab" onclick="showTab('warenwert',this)">Warenwert</button>
     <button id="tabBtnUsers" class="tab hidden" onclick="showTab('users',this)">Benutzer</button>
@@ -153,6 +154,7 @@ window.addEventListener('error', function(e){
       <div class="card col-3"><small>Gesamtbestand</small><div class="kpi" id="kpiStock">0</div></div>
       <div class="card col-3"><small>Lagerwert EK</small><div class="kpi" id="kpiEK">0 €</div></div>
       <div class="card col-3"><small>Lagerwert VK</small><div class="kpi" id="kpiVK">0 €</div></div>
+      <div class="card col-12"><h3>Überfällige Bestellungen</h3><div id="lateOrdersList"></div></div>
       <div class="card col-6"><h3>Niedrige Bestände</h3><div id="lowStockList"></div></div>
       <div class="card col-6"><h3>Letzte Bewegungen</h3><div id="recentHistory"></div></div>
     </div>
@@ -441,6 +443,40 @@ window.addEventListener('error', function(e){
       <div style="overflow:auto"><table id="valueTable"></table></div>
       <p id="valueNote"></p>
       <small class="muted">Zugang = Wareneingang, Storno = zurückgebuchte Versände, Abgang = Versand und Warenausgang. Bewertet wird mit dem aktuellen Preis des Artikels (die Historie speichert keine Preise). Der Endwert wird vom heutigen Lagerwert rückwärts berechnet.</small>
+    </div>
+  </section>
+
+  <section id="orders" class="view hidden">
+    <div class="grid">
+      <div class="card col-5" id="orderFormCard">
+        <h3 id="orderFormTitle">Neue Bestellung</h3>
+        <div class="grid">
+          <div class="col-12"><label>Lieferant</label><input id="oSupplier" placeholder="z. B. Amazon"></div>
+          <div class="col-12"><label>Position</label>
+            <select id="oPosType" onchange="toggleOrderPosType()"><option value="article">Vorhandener Artikel</option><option value="free">Freies Feld</option></select>
+          </div>
+          <div class="col-8" id="oArticleWrap"><label>Artikel</label><select id="oArticle"></select></div>
+          <div class="col-8 hidden" id="oFreeWrap"><label>Bezeichnung</label><input id="oFreeName" placeholder="z. B. HDMI-Kabel 2 m"></div>
+          <div class="col-4"><label>Menge</label><input id="oQty" type="number" min="1" value="1"></div>
+          <div class="col-12"><button id="oAddPos" class="secondary" onclick="addOrderPosition()">Position hinzufügen</button><div id="orderPositionsList"></div></div>
+          <div class="col-6"><label>Bestellnummer</label><input id="oNumber" placeholder="optional"></div>
+          <div class="col-6"><label>Status</label><select id="oStatus"><option>Bestellt</option><option>Unterwegs</option><option>Angekommen</option><option>Storniert</option></select></div>
+          <div class="col-6"><label>Bestellt am</label><input id="oDate" type="date"></div>
+          <div class="col-6"><label>Erwartet am</label><input id="oExpected" type="date"></div>
+          <div class="col-12"><label>Tracking-Link</label><input id="oTracking" placeholder="DHL/FedEx/UPS Link"></div>
+          <div class="col-12"><label>Notiz</label><textarea id="oNote"></textarea></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button onclick="saveOrder(this)">Bestellung speichern</button>
+          <button class="secondary" onclick="resetOrderForm()">Leeren</button>
+        </div>
+      </div>
+      <div class="card col-7">
+        <h3>Bestellungen</h3>
+        <input class="search" id="orderSearch" oninput="renderOrders()" placeholder="Suche nach Lieferant, Artikel, Nummer ...">
+        <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="orderShowDone" type="checkbox" onchange="renderOrders()" style="width:auto"> Angekommene und stornierte anzeigen</label>
+        <div id="ordersList"></div>
+      </div>
     </div>
   </section>
 
@@ -1114,6 +1150,7 @@ async function syncDown(){
     state.history=(histRes.data||[]).map(historyFromDb);
     saveLocal();
     render();
+    await loadOrders();
     syncState.textContent='Cloud-Sync OK';
   } catch(e){
     console.error(e);
@@ -2072,11 +2109,12 @@ async function bookOutgoing(btn){
   } finally { setLoading(btn,false); }
 }
 function render(){
-  applyRoleUI();renderSelects();renderDashboard();renderArticles();renderIssues();renderHistory();renderValueTab();renderPositions();renderOutgoingPositions()
+  applyRoleUI();renderSelects();renderDashboard();renderArticles();renderIssues();renderHistory();renderValueTab();renderOrders();renderPositions();renderOutgoingPositions()
 }
 function renderSelects(){
   const opts=state.articles.map(a=>`<option value="${a.id}">${a.name} | Bestand: ${a.stock||0}</option>`).join('');
   inArticle.innerHTML=opts;posArticle.innerHTML=opts;outArticle.innerHTML=opts;
+  const picked=oArticle.value;oArticle.innerHTML=opts;if(getArticle(picked))oArticle.value=picked;
 }
 function renderDashboard(){
   kpiArticles.textContent=state.articles.length;
@@ -2087,6 +2125,234 @@ function renderDashboard(){
   lowStockList.innerHTML=lows.map(a=>`<span class="badge low">${a.name}: ${a.stock}/${a.min}</span>`).join('')||'<small class="muted">Alles im grünen Bereich.</small>';
   recentHistory.innerHTML=state.history.slice(0,8).map(h=>`<div><b>${h.type}</b> ${h.article} (${h.qty})<br><small>${todayText(h.date)} ${h.customer||''}</small></div><hr>`).join('')||'<small class="muted">Noch keine Bewegungen.</small>';
 }
+// ---- Bestellungen: reine Nachverfolgung, ändert keinen Lagerbestand ----
+let editingOrderId=null, ordersError='', ordersChannel=null, orderPositions=[];
+
+function escapeHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function localDay(){const d=new Date();return new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,10)}
+function dayText(v){return v?new Date(v+'T00:00:00').toLocaleDateString('de-DE'):'-'}
+
+// Eigenes Laden, damit eine fehlende Tabelle den restlichen Cloud-Sync nicht blockiert.
+async function loadOrders(){
+  if(!sb)return;
+  const {data,error}=await sb.from('lager_orders').select('*').order('created_at',{ascending:false});
+  if(error){ordersError=error.message;renderOrders();return}
+  ordersError='';
+  state.orders=data||[];
+  saveLocal();
+  renderOrders();
+  if(!ordersChannel)ordersChannel=sb.channel('lager-orders').on('postgres_changes',{event:'*',schema:'public',table:'lager_orders'},()=>loadOrders()).subscribe();
+}
+function toggleOrderPosType(){
+  const free=oPosType.value==='free';
+  oFreeWrap.classList.toggle('hidden',!free);
+  oArticleWrap.classList.toggle('hidden',free);
+}
+// Nach dem Einbuchen sind Positionen und Status gesperrt, damit nichts doppelt oder falsch gebucht wird.
+function lockOrderForm(locked){
+  ['oPosType','oArticle','oFreeName','oQty','oAddPos','oStatus'].forEach(id=>document.getElementById(id).disabled=locked);
+}
+function addOrderPosition(){
+  const qty=+oQty.value||0;
+  if(!Number.isInteger(qty)||qty<=0){toast('Menge prüfen');return}
+  if(oPosType.value==='free'){
+    const name=oFreeName.value.trim();
+    if(!name){toast('Bezeichnung fehlt');return}
+    orderPositions.push({article_id:null,name,qty});
+    oFreeName.value='';
+  } else {
+    const a=getArticle(oArticle.value);
+    if(!a){toast('Artikel wählen');return}
+    const existing=orderPositions.find(p=>p.article_id===a.id);
+    if(existing)existing.qty+=qty;else orderPositions.push({article_id:a.id,name:a.name,qty});
+  }
+  oQty.value=1;
+  renderOrderPositions();
+}
+function removeOrderPosition(i){orderPositions.splice(i,1);renderOrderPositions()}
+function renderOrderPositions(){
+  const locked=!!(state.orders||[]).find(o=>o.id===editingOrderId)?.booked_at;
+  orderPositionsList.innerHTML=orderPositions.map((p,i)=>`<div class="position-box"><b>${+p.qty} × ${escapeHtml(p.name)}</b> <span class="badge">${p.article_id?'Lager':'frei'}</span>${locked?'':` <button class="danger" onclick="removeOrderPosition(${i})">Entfernen</button>`}</div>`).join('')||'<small class="muted">Noch keine Positionen.</small>';
+}
+
+// Bucht die Lagerartikel einer Bestellung genau einmal als Wareneingang. Freie Positionen werden nicht gebucht.
+async function receiveOrder(id){
+  if(sb){await syncDown()}
+  const o=(state.orders||[]).find(x=>x.id===id);
+  if(!o)return false;
+  const stocked=(o.positions||[]).filter(p=>p.article_id);
+  const missing=stocked.filter(p=>!getArticle(p.article_id));
+  if(missing.length){toast('Artikel existiert nicht mehr: '+missing.map(p=>p.name).join(', '));return false}
+  const book=!o.booked_at&&stocked.length>0;
+  const list=stocked.map(p=>`${p.qty} × ${p.name}`).join('\n');
+  if(book&&!confirm('Als angekommen markieren und in den Bestand einbuchen?\n\n'+list))return false;
+  const fields={status:'Angekommen',received_at:now(),booked_at:book?now():(o.booked_at||null)};
+  const comment='Bestellung '+(o.order_number||o.supplier);
+  if(!sb){
+    if(book)stocked.forEach(p=>{
+      const a=getArticle(p.article_id); a.stock=(+a.stock||0)+(+p.qty);
+      state.history.unshift({id:uid(),type:'Wareneingang',date:now(),article_id:a.id,article:a.name,qty:+p.qty,user:currentUserName(),comment,customer:'',project:'',tracking_code:'',serials:''});
+    });
+    Object.assign(o,fields);saveLocal();render();
+    return true;
+  }
+  if(!book){
+    const {error}=await sb.from('lager_orders').update(fields).eq('id',id);
+    if(error){toast('Supabase Fehler: '+error.message);return false}
+    await loadOrders();
+    return true;
+  }
+  // Erst die Bestellung "reservieren": nur wer booked_at setzen kann, bucht. Verhindert Doppelbuchung durch zwei Nutzer.
+  const {data,error}=await sb.from('lager_orders').update(fields).eq('id',id).is('booked_at',null).select();
+  if(error){toast('Supabase Fehler: '+error.message);return false}
+  if(!data?.length){toast('Bestellung wurde bereits eingebucht');await loadOrders();return false}
+  const result=await applyStockDeltasSequential(stocked.map(p=>({article_id:p.article_id,delta:+p.qty})));
+  if(result.failure){
+    await rollbackStock(result.originalStock,result.touchedIds);
+    await sb.from('lager_orders').update({status:o.status,received_at:null,booked_at:null}).eq('id',id);
+    toast('Einbuchen abgebrochen: '+result.failure);
+    await syncDown();
+    return false;
+  }
+  const {error:eHist}=await sb.from('lager_history').insert(stocked.map(p=>({
+    type:'Wareneingang',article_id:p.article_id,article_name:p.name,qty:+p.qty,user_name:currentUserName(),
+    comment,customer:'',project:'',tracking_code:'',serials:''
+  })));
+  if(eHist)toast('Bestand gebucht, aber Historie fehlt: '+eHist.message);
+  await syncDown();
+  return true;
+}
+function resetOrderForm(){
+  editingOrderId=null;
+  orderPositions=[];lockOrderForm(false);renderOrderPositions();
+  oFreeName.value='';oQty.value=1;
+  ['oSupplier','oNumber','oExpected','oTracking','oNote'].forEach(id=>document.getElementById(id).value='');
+  oStatus.value='Bestellt';oDate.value=localDay();
+  orderFormTitle.textContent='Neue Bestellung';
+}
+async function saveOrder(btn){
+  if(denyIfNoPermission(canBook()))return;
+  if(!oSupplier.value.trim()){toast('Lieferant fehlt');return}
+  if(!orderPositions.length){toast('Mindestens eine Position hinzufügen');return}
+  const old=(state.orders||[]).find(o=>o.id===editingOrderId);
+  const wanted=oStatus.value;
+  // "Angekommen" wird erst nach dem Speichern über receiveOrder gesetzt (mit Einbuchung).
+  const arriving=wanted==='Angekommen'&&!old?.booked_at;
+  const status=arriving?(old&&old.status!=='Angekommen'?old.status:'Bestellt'):wanted;
+  const positions=orderPositions.map(p=>({...p}));
+  const fields={
+    supplier:oSupplier.value.trim(),positions,items:positions.map(p=>`${p.qty} × ${p.name}`).join('\n'),
+    order_number:oNumber.value.trim(),order_date:oDate.value||null,expected_date:oExpected.value||null,
+    tracking_link:oTracking.value.trim(),status,note:oNote.value.trim(),
+    received_at:status==='Angekommen'?(old?.received_at||now()):null
+  };
+  setLoading(btn,true);
+  try{
+    const added={id:uid(),created_at:now(),created_by_name:currentUserName(),booked_at:null,...fields};
+    const id=old?old.id:added.id;
+    if(sb){
+      const {error}=old?await sb.from('lager_orders').update(fields).eq('id',old.id):await sb.from('lager_orders').insert(added);
+      if(error){toast('Supabase Fehler: '+error.message);return}
+      await loadOrders();
+    } else {
+      state.orders=state.orders||[];
+      if(old)Object.assign(old,fields);else state.orders.unshift(added);
+      saveLocal();
+    }
+    resetOrderForm();
+    if(arriving)await receiveOrder(id);
+    renderOrders();toast('Bestellung gespeichert');
+  } finally { setLoading(btn,false); }
+}
+function editOrder(id){
+  if(denyIfNoPermission(canBook()))return;
+  const o=(state.orders||[]).find(x=>x.id===id);
+  if(!o)return;
+  editingOrderId=id;
+  orderPositions=o.positions?.length?o.positions.map(p=>({...p})):[{article_id:null,name:o.items||'',qty:1}];
+  lockOrderForm(!!o.booked_at);renderOrderPositions();
+  oSupplier.value=o.supplier||'';oNumber.value=o.order_number||'';oStatus.value=o.status;
+  oDate.value=o.order_date||'';oExpected.value=o.expected_date||'';oTracking.value=o.tracking_link||'';oNote.value=o.note||'';
+  orderFormTitle.textContent='Bestellung bearbeiten';
+  orderFormCard.scrollIntoView({behavior:'smooth'});
+}
+async function setOrderStatus(id,status,el){
+  if(denyIfNoPermission(canBook()))return;
+  const o=(state.orders||[]).find(x=>x.id===id);
+  if(!o)return;
+  setLoading(el,true);
+  try{
+    if(status==='Angekommen'){if(await receiveOrder(id))toast('Bestellung angekommen');return}
+    const fields={status,received_at:null};
+    if(sb){
+      const {error}=await sb.from('lager_orders').update(fields).eq('id',id);
+      if(error){toast('Supabase Fehler: '+error.message);return}
+      await loadOrders();
+    } else {Object.assign(o,fields);saveLocal();renderOrders()}
+    toast('Status geändert: '+status);
+  } finally { setLoading(el,false); }
+}
+async function deleteOrder(id,btn){
+  if(denyIfNoPermission(isAdmin()))return;
+  if(!confirm('Bestellung wirklich löschen?'))return;
+  setLoading(btn,true);
+  try{
+    if(sb){
+      const {error}=await sb.from('lager_orders').delete().eq('id',id);
+      if(error){toast('Supabase Fehler: '+error.message);return}
+      await loadOrders();
+    } else {state.orders=state.orders.filter(o=>o.id!==id);saveLocal();renderOrders()}
+    if(editingOrderId===id)resetOrderForm();
+  } finally { setLoading(btn,false); }
+}
+// Dashboard: offene Bestellungen, deren erwartetes Lieferdatum überschritten ist.
+function renderLateOrders(){
+  const box=document.getElementById('lateOrdersList');
+  if(!box)return;
+  if(sb&&ordersError){box.innerHTML='<small class="muted">Bestellungen konnten nicht geladen werden.</small>';return}
+  const today=localDay();
+  const late=(state.orders||[])
+    .filter(o=>(o.status==='Bestellt'||o.status==='Unterwegs')&&o.expected_date&&o.expected_date<today)
+    .sort((a,b)=>a.expected_date.localeCompare(b.expected_date));
+  box.innerHTML=late.map(o=>{
+    const days=Math.round((new Date(today)-new Date(o.expected_date))/86400000);
+    const url=safeExternalUrl(o.tracking_link);
+    return `<div><span class="badge low">${days} ${days===1?'Tag':'Tage'} überfällig</span> <b>${escapeHtml(o.supplier)}</b>${o.order_number?' · '+escapeHtml(o.order_number):''} · erwartet ${dayText(o.expected_date)} · ${escapeHtml(o.status)}${url?` · <a href="${escapeHtml(url)}" target="_blank" rel="noopener">Sendung verfolgen</a>`:''}<br><small>${escapeHtml(o.items).replace(/\n/g,', ')}</small></div><hr>`;
+  }).join('')||'<small class="muted">Alles im Zeitplan.</small>';
+}
+function renderOrders(){
+  renderLateOrders();
+  const box=document.getElementById('ordersList');
+  if(!box)return;
+  orderFormCard.classList.toggle('hidden',!canBook());
+  if(!oDate.value&&!editingOrderId)oDate.value=localDay();
+  renderOrderPositions();
+  if(sb&&ordersError){box.innerHTML=`<p>Bestellungen konnten nicht geladen werden: ${escapeHtml(ordersError)}<br><small class="muted">Wurde supabase/lager_orders.sql schon ausgeführt?</small></p>`;return}
+  const q=orderSearch.value.toLowerCase(), showDone=orderShowDone.checked, today=localDay();
+  const list=(state.orders||[])
+    .filter(o=>showDone||(o.status!=='Angekommen'&&o.status!=='Storniert'))
+    .filter(o=>[o.supplier,o.items,o.order_number,o.note].join(' ').toLowerCase().includes(q));
+  box.innerHTML=list.map(o=>{
+    const url=safeExternalUrl(o.tracking_link);
+    const open=o.status==='Bestellt'||o.status==='Unterwegs';
+    const late=open&&o.expected_date&&o.expected_date<today;
+    const id=escapeHtml(o.id);
+    return `<div class="position-box">
+      <b>${escapeHtml(o.supplier)}</b>${o.order_number?' · '+escapeHtml(o.order_number):''} ${late?'<span class="badge low">überfällig</span>':''}<br>
+      <div style="white-space:pre-wrap">${escapeHtml(o.items)}</div>
+      <small>Bestellt: ${dayText(o.order_date)} · Erwartet: ${dayText(o.expected_date)}${o.booked_at?' · eingebucht':''}${o.received_at?' · Angekommen: '+new Date(o.received_at).toLocaleDateString('de-DE'):''} · von ${escapeHtml(o.created_by_name||'-')}</small><br>
+      ${url?`<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Sendung verfolgen (${escapeHtml(getTrackingInfo(url).label)})</a><br>`:o.tracking_link?`<small>Tracking: ${escapeHtml(o.tracking_link)}</small><br>`:''}
+      ${o.note?`<small>${escapeHtml(o.note)}</small><br>`:''}
+      <div class="row" style="margin-top:8px">
+        <span class="badge ${o.status==='Angekommen'?'ok':''}">${escapeHtml(o.status)}</span>
+        ${canBook()&&open?`<button onclick="setOrderStatus('${id}','Angekommen',this)">Angekommen</button>`:''}
+        ${canBook()?`<button class="secondary" onclick="editOrder('${id}')">Bearbeiten</button>`:''}
+        ${isAdmin()?`<button class="danger" onclick="deleteOrder('${id}',this)">Löschen</button>`:''}
+      </div>
+    </div>`;
+  }).join('')||'<small class="muted">Keine Bestellungen.</small>';
+}
+
 const MONTH_NAMES=['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'];
 
 // Bewertet jede Historien-Bewegung mit dem aktuellen EK/VK des Artikels.
