@@ -465,6 +465,7 @@ window.addEventListener('error', function(e){
           <div class="col-6"><label>Erwartet am</label><input id="oExpected" type="date"></div>
           <div class="col-12"><label>Tracking-Link</label><input id="oTracking" placeholder="DHL/FedEx/UPS Link"></div>
           <div class="col-12"><label>Notiz</label><textarea id="oNote"></textarea></div>
+          <div class="col-12"><label>Rechnung(en) als PDF (optional)</label><input id="oInvoices" type="file" accept="application/pdf,.pdf" multiple></div>
         </div>
         <div class="row" style="margin-top:12px">
           <button onclick="saveOrder(this)">Bestellung speichern</button>
@@ -2225,7 +2226,7 @@ async function receiveOrder(id){
 function resetOrderForm(){
   editingOrderId=null;
   orderPositions=[];lockOrderForm(false);renderOrderPositions();
-  oFreeName.value='';oQty.value=1;
+  oFreeName.value='';oQty.value=1;oInvoices.value='';
   ['oSupplier','oNumber','oExpected','oTracking','oNote'].forEach(id=>document.getElementById(id).value='');
   oStatus.value='Bestellt';oDate.value=localDay();
   orderFormTitle.textContent='Neue Bestellung';
@@ -2234,6 +2235,10 @@ async function saveOrder(btn){
   if(denyIfNoPermission(canBook()))return;
   if(!oSupplier.value.trim()){toast('Lieferant fehlt');return}
   if(!orderPositions.length){toast('Mindestens eine Position hinzufügen');return}
+  // Dateien vorab prüfen und merken, resetOrderForm leert das Feld.
+  const files=[...oInvoices.files];
+  if(files.length&&!sb){toast('PDF-Upload erfordert Cloud-Verbindung.');return}
+  if(files.some(x=>(x.type!=='application/pdf'&&!/[.]pdf$/i.test(x.name))||x.size>10*1024*1024)){toast('Nur PDF-Dateien bis 10 MB');return}
   const old=(state.orders||[]).find(o=>o.id===editingOrderId);
   const wanted=oStatus.value;
   // "Angekommen" wird erst nach dem Speichern über receiveOrder gesetzt (mit Einbuchung).
@@ -2260,6 +2265,8 @@ async function saveOrder(btn){
       saveLocal();
     }
     resetOrderForm();
+    // Schlägt ein Upload fehl, bleibt die Bestellung gespeichert; die PDF kann in der Liste nachgereicht werden.
+    for(const file of files)await uploadInvoice(id,file,null);
     if(arriving)await receiveOrder(id);
     renderOrders();toast('Bestellung gespeichert');
   } finally { setLoading(btn,false); }
@@ -2292,14 +2299,65 @@ async function setOrderStatus(id,status,el){
     toast('Status geändert: '+status);
   } finally { setLoading(el,false); }
 }
+// Rechnungs-PDFs liegen in einem privaten Storage-Bucket; geöffnet wird über einen kurz gültigen Link.
+const INVOICE_BUCKET='lager-invoices';
+function pickInvoice(id,btn){
+  if(denyIfNoPermission(canBook()))return;
+  if(!sb){toast('PDF-Upload erfordert Cloud-Verbindung.');return}
+  const input=document.createElement('input');
+  input.type='file';input.accept='application/pdf,.pdf';
+  input.onchange=()=>uploadInvoice(id,input.files[0],btn);
+  input.click();
+}
+async function uploadInvoice(id,file,btn){
+  if(!file)return;
+  if(file.type!=='application/pdf'&&!/[.]pdf$/i.test(file.name)){toast('Bitte eine PDF-Datei wählen');return}
+  if(file.size>10*1024*1024){toast('PDF ist größer als 10 MB');return}
+  setLoading(btn,true);
+  try{
+    const path=id+'/'+uid()+'.pdf';
+    const {error:eUp}=await sb.storage.from(INVOICE_BUCKET).upload(path,file,{contentType:'application/pdf'});
+    if(eUp){toast('Upload fehlgeschlagen: '+eUp.message);return}
+    await loadOrders();
+    const o=(state.orders||[]).find(x=>x.id===id);
+    const {error}=o?await sb.from('lager_orders').update({invoices:[...(o.invoices||[]),{path,name:file.name}]}).eq('id',id):{error:{message:'Bestellung nicht gefunden'}};
+    if(error){await sb.storage.from(INVOICE_BUCKET).remove([path]);toast('Supabase Fehler: '+error.message);return}
+    await loadOrders();
+    toast('Rechnung hochgeladen');
+  } finally { setLoading(btn,false); }
+}
+async function openInvoice(id,i){
+  const inv=(state.orders||[]).find(x=>x.id===id)?.invoices?.[i];
+  if(!inv||!sb)return;
+  // Fenster sofort öffnen, sonst greift der Popup-Blocker nach dem await.
+  const win=window.open('','_blank');
+  const {data,error}=await sb.storage.from(INVOICE_BUCKET).createSignedUrl(inv.path,60);
+  if(error){win?.close();toast('Fehler: '+error.message);return}
+  if(win){win.opener=null;win.location=data.signedUrl}else window.location.href=data.signedUrl;
+}
+async function removeInvoice(id,i,btn){
+  if(denyIfNoPermission(canBook()))return;
+  const o=(state.orders||[]).find(x=>x.id===id), inv=o?.invoices?.[i];
+  if(!inv||!sb||!confirm('Rechnung "'+inv.name+'" wirklich entfernen?'))return;
+  setLoading(btn,true);
+  try{
+    const {error}=await sb.from('lager_orders').update({invoices:o.invoices.filter(x=>x.path!==inv.path)}).eq('id',id);
+    if(error){toast('Supabase Fehler: '+error.message);return}
+    const {error:eDel}=await sb.storage.from(INVOICE_BUCKET).remove([inv.path]);
+    if(eDel)toast('Datei konnte nicht gelöscht werden: '+eDel.message);
+    await loadOrders();
+  } finally { setLoading(btn,false); }
+}
 async function deleteOrder(id,btn){
   if(denyIfNoPermission(isAdmin()))return;
   if(!confirm('Bestellung wirklich löschen?'))return;
   setLoading(btn,true);
   try{
     if(sb){
+      const files=((state.orders||[]).find(o=>o.id===id)?.invoices||[]).map(x=>x.path);
       const {error}=await sb.from('lager_orders').delete().eq('id',id);
       if(error){toast('Supabase Fehler: '+error.message);return}
+      if(files.length)await sb.storage.from(INVOICE_BUCKET).remove(files);
       await loadOrders();
     } else {state.orders=state.orders.filter(o=>o.id!==id);saveLocal();renderOrders()}
     if(editingOrderId===id)resetOrderForm();
@@ -2343,7 +2401,9 @@ function renderOrders(){
       <small>Bestellt: ${dayText(o.order_date)} · Erwartet: ${dayText(o.expected_date)}${o.booked_at?' · eingebucht':''}${o.received_at?' · Angekommen: '+new Date(o.received_at).toLocaleDateString('de-DE'):''} · von ${escapeHtml(o.created_by_name||'-')}</small><br>
       ${url?`<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Sendung verfolgen (${escapeHtml(getTrackingInfo(url).label)})</a><br>`:o.tracking_link?`<small>Tracking: ${escapeHtml(o.tracking_link)}</small><br>`:''}
       ${o.note?`<small>${escapeHtml(o.note)}</small><br>`:''}
+      ${canBook()?(o.invoices||[]).map((inv,i)=>`<div class="row" style="margin-top:6px">📄 <small>${escapeHtml(inv.name)}</small> <button class="secondary" onclick="openInvoice('${id}',${i})">Öffnen</button> <button class="danger" onclick="removeInvoice('${id}',${i},this)">Entfernen</button></div>`).join(''):''}
       <div class="row" style="margin-top:8px">
+        ${canBook()?`<button class="secondary" onclick="pickInvoice('${id}',this)">Rechnung (PDF) hinzufügen</button>`:''}
         <span class="badge ${o.status==='Angekommen'?'ok':''}">${escapeHtml(o.status)}</span>
         ${canBook()&&open?`<button onclick="setOrderStatus('${id}','Angekommen',this)">Angekommen</button>`:''}
         ${canBook()?`<button class="secondary" onclick="editOrder('${id}')">Bearbeiten</button>`:''}
